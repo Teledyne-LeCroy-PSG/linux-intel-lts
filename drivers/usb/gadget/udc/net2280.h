@@ -109,6 +109,7 @@ struct net2280_ep {
 						is_in : 1,
 						is_iso : 1,
 						responded : 1;
+	u8					dma_chan;	/* 0..3 if ep->dma assigned, 0xFF otherwise */
 };
 
 static inline void allow_status(struct net2280_ep *ep)
@@ -150,6 +151,7 @@ struct net2280 {
 	struct usb_gadget		gadget;
 	spinlock_t			lock;
 	struct net2280_ep		ep[9];
+	struct net2280_ep				*dma_ep[4];	/* DMA channel -> endpoint mapping */
 	struct usb_gadget_driver	*driver;
 	unsigned			enabled : 1,
 					protocol_stall : 1,
@@ -181,6 +183,8 @@ struct net2280 {
 	struct net2280_ep_regs		__iomem *epregs;
 	struct usb338x_ll_regs		__iomem *llregs;
 	struct usb338x_pl_regs		__iomem *plregs;
+	struct usb338x_fifo_regs		__iomem *fiforegs;
+	struct usb338x_pm_regs		__iomem *pmregs;
 
 	struct dma_pool			*requests;
 	/* statistics...*/
