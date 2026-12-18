@@ -2576,6 +2576,8 @@ static void usb_reinit_338x(struct net2280 *dev)
 	 */
 	dev->dma_ep[0] = dev->dma_ep[1] = dev->dma_ep[2] = dev->dma_ep[3] = NULL;
 	if (dev->enhanced_mode) {
+		dev->ep[2].dma = NULL;
+		dev->ep[4].dma = NULL;
 		/* ep indices in enhanced mode: 1=ep1in, 3=ep3in, 6=ep2in, 8=ep4in */
 		dev->ep[1].dma = &dev->dma[0]; dev->ep[1].dma_chan = 0; dev->dma_ep[0] = &dev->ep[1];
 		dev->ep[6].dma = &dev->dma[1]; dev->ep[6].dma_chan = 1; dev->dma_ep[1] = &dev->ep[6];
