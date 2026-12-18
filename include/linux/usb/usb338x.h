@@ -95,6 +95,12 @@ struct usb338x_fifo_regs {
 	u32     unused[3];
 } __packed;
 
+struct usb338x_pm_regs {
+	/* offset 0x06C0 */
+	u32     pm_ctl;
+	u32     pm_stat;
+} __packed;
+
 
 /* Link layer */
 struct usb338x_ll_regs {

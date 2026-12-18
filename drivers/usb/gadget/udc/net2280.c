@@ -142,6 +142,17 @@ static bool enable_suspend;
 /* "modprobe net2280 enable_suspend=1" etc */
 module_param(enable_suspend, bool, 0444);
 
+/*
+ * For sustained SuperSpeed bulk IN streaming, avoid stopping and restarting
+ * the DMA engine on every DMA transaction-done interrupt. Stop/restart cycles
+ * can create short NRDY bubbles that collapse host bursting, especially when
+ * only one IN endpoint is active.
+ */
+static bool dma_in_no_stop = true;
+module_param(dma_in_no_stop, bool, 0444);
+MODULE_PARM_DESC(dma_in_no_stop,
+    "Do not stop/restart DMA engine on IN completions (improves sustained burst)");
+
 #define	DIR_STRING(bAddress) (((bAddress) & USB_DIR_IN) ? "in" : "out")
 
 static char *type_string(u8 bmAttributes)
@@ -203,13 +214,13 @@ net2280_enable(struct usb_ep *_ep, const struct usb_endpoint_descriptor *desc)
 	}
 
 	/* erratum 0119 workaround ties up an endpoint number */
-	if ((desc->bEndpointAddress & 0x0f) == EP_DONTUSE) {
+	if (usb_endpoint_num(desc) == EP_DONTUSE) {
 		ret = -EDOM;
 		goto print_err;
 	}
 
 	if (dev->quirks & PLX_PCIE) {
-		if ((desc->bEndpointAddress & 0x0f) >= 0x0c) {
+		if (usb_endpoint_num(desc) >= 0x0c) {
 			ret = -EDOM;
 			goto print_err;
 		}
@@ -255,7 +266,7 @@ net2280_enable(struct usb_ep *_ep, const struct usb_endpoint_descriptor *desc)
 		else
 			tmp &= ~USB3380_EP_CFG_MASK_OUT;
 	}
-	type = (desc->bmAttributes & USB_ENDPOINT_XFERTYPE_MASK);
+	type = usb_endpoint_type(desc);
 	if (type == USB_ENDPOINT_XFER_INT) {
 		/* erratum 0105 workaround prevents hs NYET */
 		if (dev->chiprev == 0100 &&
@@ -304,7 +315,7 @@ net2280_enable(struct usb_ep *_ep, const struct usb_endpoint_descriptor *desc)
 
 	/* for OUT transfers, block the rx fifo until a read is posted */
 	if (!ep->is_in)
-		writel(BIT(SET_NAK_OUT_PACKETS), &ep->regs->ep_rsp);
+		writel(BIT(CLEAR_NAK_OUT_PACKETS), &ep->regs->ep_rsp);
 	else if (!(dev->quirks & PLX_2280)) {
 		/* Added for 2282, Don't use nak packets on an in endpoint,
 		 * this was ignored on 2280
@@ -315,6 +326,20 @@ net2280_enable(struct usb_ep *_ep, const struct usb_endpoint_descriptor *desc)
 
 	if (dev->quirks & PLX_PCIE)
 		ep_clear_seqnum(ep);
+		
+	/*
+	 * USB3380 USB 2.0 high-speed bulk OUT: initialize DATA0 on
+	 * endpoint enable, including alternate-setting reconfiguration.
+	 * Do not reset the toggle on normal request completion.
+	 */
+	if ((dev->quirks & PLX_PCIE) &&
+	    dev->gadget.speed == USB_SPEED_HIGH &&
+	    !ep->is_in &&
+	    type == USB_ENDPOINT_XFER_BULK) {
+		writel(BIT(CLEAR_ENDPOINT_TOGGLE), &ep->regs->ep_rsp);
+		(void)readl(&ep->regs->ep_rsp);
+	}
+
 	writel(tmp, &ep->cfg->ep_cfg);
 
 	/* enable irqs */
@@ -327,7 +352,7 @@ net2280_enable(struct usb_ep *_ep, const struct usb_endpoint_descriptor *desc)
 			tmp |= readl(&ep->regs->ep_irqenb);
 		writel(tmp, &ep->regs->ep_irqenb);
 	} else {				/* dma, per-request */
-		tmp = BIT((8 + ep->num));	/* completion */
+		tmp = BIT(9 + ep->dma_chan);	/* DMA_A..DMA_D completion */
 		tmp |= readl(&dev->regs->pciirqenb1);
 		writel(tmp, &dev->regs->pciirqenb1);
 
@@ -533,8 +558,23 @@ static int net2280_disable(struct usb_ep *_ep)
 	/* synch memory views with the device */
 	(void)readl(&ep->cfg->ep_cfg);
 
-	if (!ep->dma && ep->num >= 1 && ep->num <= 4)
-		ep->dma = &ep->dev->dma[ep->num - 1];
+	if (!ep->dma) {
+		if ((ep->dev->quirks & PLX_PCIE) && ep->dev->enhanced_mode) {
+			switch (ep->num) {
+			case 1: ep->dma = &ep->dev->dma[0]; ep->dma_chan = 0; ep->dev->dma_ep[0] = ep; break;
+			case 3: ep->dma = &ep->dev->dma[2]; ep->dma_chan = 2; ep->dev->dma_ep[2] = ep; break;
+			case 6: ep->dma = &ep->dev->dma[1]; ep->dma_chan = 1; ep->dev->dma_ep[1] = ep; break;
+			case 8: ep->dma = &ep->dev->dma[3]; ep->dma_chan = 3; ep->dev->dma_ep[3] = ep; break;
+			default: break;
+			}
+		} else {
+			if (ep->num >= 1 && ep->num <= 4) {
+				ep->dma = &ep->dev->dma[ep->num - 1];
+				ep->dma_chan = ep->num - 1;
+				ep->dev->dma_ep[ep->dma_chan] = ep;
+			}
+		}
+	}
 
 	spin_unlock_irqrestore(&ep->dev->lock, flags);
 	return 0;
@@ -654,7 +694,6 @@ static void write_fifo(struct net2280_ep *ep, struct usb_request *req)
 		set_fifo_bytecount(ep, count & 0x03);
 		writel(tmp, &regs->ep_data);
 	}
-
 	/* pci writes may still be posted */
 }
 
@@ -822,11 +861,33 @@ static void fill_dma_desc(struct net2280_ep *ep,
 	td->dmacount = cpu_to_le32(dmacount);
 }
 
+/*
+ * Descriptor VALID-bit polling rate: the upstream driver used POLL_100_USEC as
+ * an erratum 0116 workaround. For sustained SuperSpeed bulk IN throughput on a
+ * single endpoint, a 100us polling latency can create NRDY/flow-control bubbles.
+ *
+ * Prefer a smaller polling interval when supported by the USB338x headers.
+ * This keeps compatibility with older trees by falling back to POLL_100_USEC.
+ */
+#ifndef NET2280_DESC_POLL
+#if defined(POLL_1_USEC)
+#define NET2280_DESC_POLL POLL_1_USEC
+#elif defined(POLL_10_USEC)
+#define NET2280_DESC_POLL POLL_10_USEC
+#elif defined(POLL_25_USEC)
+#define NET2280_DESC_POLL POLL_25_USEC
+#elif defined(POLL_50_USEC)
+#define NET2280_DESC_POLL POLL_50_USEC
+#else
+#define NET2280_DESC_POLL POLL_100_USEC
+#endif
+#endif
+
 static const u32 dmactl_default =
 		BIT(DMA_SCATTER_GATHER_DONE_INTERRUPT) |
 		BIT(DMA_CLEAR_COUNT_ENABLE) |
 		/* erratum 0116 workaround part 1 (use POLLING) */
-		(POLL_100_USEC << DESCRIPTOR_POLLING_RATE) |
+		(NET2280_DESC_POLL << DESCRIPTOR_POLLING_RATE) |
 		BIT(DMA_VALID_BIT_POLLING_ENABLE) |
 		BIT(DMA_VALID_BIT_ENABLE) |
 		BIT(DMA_SCATTER_GATHER_ENABLE) |
@@ -1060,15 +1121,12 @@ net2280_queue(struct usb_ep *_ep, struct usb_request *_req, gfp_t gfp_flags)
 					 * _req->status doesn't change for
 					 * short reads (only _req->actual)
 					 */
-					if (read_fifo(ep, req) &&
-							ep->num == 0) {
+					if(read_fifo(ep, req)){
 						done(ep, req, 0);
-						allow_status(ep);
+						if (ep->num == 0)
+							allow_status(ep);
+						 
 						/* don't queue it */
-						req = NULL;
-					} else if (read_fifo(ep, req) &&
-							ep->num != 0) {
-						done(ep, req, 0);
 						req = NULL;
 					} else
 						s = readl(&ep->regs->ep_stat);
@@ -1334,7 +1392,7 @@ net2280_set_halt_and_wedge(struct usb_ep *_ep, int value, int wedged)
 		retval = -ESHUTDOWN;
 		goto print_err;
 	}
-	if (ep->desc /* not ep0 */ && (ep->desc->bmAttributes & 0x03)
+	if (ep->desc /* not ep0 */ && usb_endpoint_type(ep->desc)
 						== USB_ENDPOINT_XFER_ISOC) {
 		retval = -EINVAL;
 		goto print_err;
@@ -1614,6 +1672,283 @@ static int net2280_start(struct usb_gadget *_gadget,
 static int net2280_stop(struct usb_gadget *_gadget);
 static void net2280_async_callbacks(struct usb_gadget *_gadget, bool enable);
 
+
+#define	NET2280_IOCTL_READ_IRQ_STATUS	_IO('g', 1)
+#define	NET2280_IOCTL_PRINT_REGISTERS	_IO('g', 3)
+#define	NET2280_IOCTL_READ_REGISTER	_IOW('g', 5, int)
+#define	NET2280_IOCTL_WRITE_REGISTER	_IOW('g', 6, unsigned long)
+
+
+static int net2280_ioctl(struct usb_gadget *g, unsigned code, unsigned long param)
+{
+	unsigned long		resource, len;
+	void			__iomem *base = NULL;
+    struct net2280 *dev = container_of(g, struct net2280, gadget);
+
+    switch (code) {
+
+    case NET2280_IOCTL_READ_IRQ_STATUS:
+	{
+        return readl(&dev->regs->irqstat0);
+    }
+    break;
+    case NET2280_IOCTL_READ_REGISTER:
+	{
+		int address = 0;
+		if(copy_from_user(&address, (char __user *) param, sizeof(address)))
+			return -EFAULT;
+
+		resource = pci_resource_start(dev->pdev, 0);
+		len = pci_resource_len(dev->pdev, 0);
+		base = ioremap(resource, len);
+		return readl(base + address);
+    }
+    break;
+
+    case NET2280_IOCTL_WRITE_REGISTER:
+	{
+		unsigned long address_value = 0;
+		if(copy_from_user(&address_value, (char __user *) param, sizeof(address_value)))
+			return -EFAULT;
+
+		int address = address_value & 0x00000000ffffffff;
+		int value = (address_value & 0xffffffff00000000) >> 32;
+		pr_info("Writing %08X to USB register %08X\n", value, address);
+		resource = pci_resource_start(dev->pdev, 0);
+		len = pci_resource_len(dev->pdev, 0);
+		base = ioremap(resource, len);
+		writel(value, base + address);
+		return 0;
+    }
+    break;
+
+    case NET2280_IOCTL_PRINT_REGISTERS:
+	{
+        int tmp = readl(&dev->regs->devinit);
+		pr_info("#### REGS ####\n");
+        //regs
+		pr_info("devinit: %08X\n", tmp);
+		tmp = readl(&dev->regs->pciirqenb0);
+		pr_info("pciirqenb0: %08X\n", tmp);
+		tmp = readl(&dev->regs->pciirqenb1);
+		pr_info("pciirqenb1: %08X\n", tmp);
+		tmp = readl(&dev->regs->cpu_irqenb0);
+		pr_info("cpu_irqenb0: %08X\n", tmp);
+		tmp = readl(&dev->regs->cpu_irqenb1);
+		pr_info("cpu_irqenb1: %08X\n", tmp);
+		tmp = readl(&dev->regs->usbirqenb1);
+		pr_info("usbirqenb1: %08X\n", tmp);
+		tmp = readl(&dev->regs->irqstat0);
+		pr_info("irqstat0: %08X\n", tmp);
+		tmp = readl(&dev->regs->irqstat1);
+		pr_info("irqstat1: %08X\n", tmp);
+		tmp = readl(&dev->regs->idxaddr);
+		pr_info("idxaddr: %08X\n", tmp);
+		tmp = readl(&dev->regs->idxdata);
+		pr_info("idxdata: %08X\n", tmp);
+		tmp = readl(&dev->regs->fifoctl);
+		pr_info("fifoctl: %08X\n", tmp);
+		tmp = readl(&dev->regs->memaddr);
+		pr_info("memaddr: %08X\n", tmp);
+		tmp = readl(&dev->regs->memdata0);
+		pr_info("memdata0: %08X\n", tmp);
+		tmp = readl(&dev->regs->memdata1);
+		pr_info("memdata1: %08X\n", tmp);
+		tmp = readl(&dev->regs->gpioctl);
+		pr_info("gpioctl: %08X\n", tmp);
+		tmp = readl(&dev->regs->gpiostat);
+		pr_info("gpiostat: %08X\n", tmp);
+        //ext regs
+		pr_info("#### USB EXT ####\n");
+		tmp = readl(&dev->usb_ext->usbclass);
+		pr_info("usbclass: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->ss_sel);
+		pr_info("ss_sel: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->ss_del);
+		pr_info("ss_del: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->usb2lpm);
+		pr_info("usb2lpm: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->usb3belt);
+		pr_info("usb3belt: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->usbctl2);
+		pr_info("usbctl2: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->in_timeout);
+		pr_info("in_timeout: %08X\n", tmp);
+		tmp = readl(&dev->usb_ext->isodelay);
+		pr_info("isodelay: %08X\n", tmp);
+		//dma regs
+		pr_info("#### DMA REGS ####\n");
+		for(int i = 0; i< 4;i++){
+			tmp = readl(&dev->dma[i].dmactl);
+			pr_info("dmactl[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->dma[i].dmastat);
+			pr_info("dmastat[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->dma[i].dmacount);
+			pr_info("dmacount[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->dma[i].dmaaddr);
+			pr_info("dmaaddr[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->dma[i].dmadesc);
+			pr_info("dmadesc[%d]: %08X\n", i, tmp);
+		}
+        //fifo regs
+		pr_info("#### FIFO REGS ####\n");
+		for(int i = 0 ; i < 6 ; i++){
+			tmp = readl(&dev->fiforegs[i].ep_fifo_size_base);
+			pr_info("ep_fifo_size_base[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->fiforegs[i].ep_fifo_out_wrptr);
+			pr_info("ep_fifo_out_wrptr[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->fiforegs[i].ep_fifo_out_rdptr);
+			pr_info("ep_fifo_out_rdptr[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->fiforegs[i].ep_fifo_in_wrptr);
+			pr_info("ep_fifo_in_wrptr[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->fiforegs[i].ep_fifo_in_rdptr);
+			pr_info("ep_fifo_in_rdptr[%d]: %08X\n", i, tmp);
+			pr_info("----------------\n");
+		}
+        //ll regs
+		pr_info("#### LL REGS ####\n");
+		tmp = readl(&dev->llregs->ll_ltssm_ctrl1);
+		pr_info("ll_ltssm_ctrl1: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_ltssm_ctrl2);
+		pr_info("ll_ltssm_ctrl2: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_ltssm_ctrl3);
+		pr_info("ll_ltssm_ctrl3: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_general_ctrl0);
+		pr_info("ll_general_ctrl0: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_general_ctrl1);
+		pr_info("ll_general_ctrl1: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_general_ctrl2);
+		pr_info("ll_general_ctrl2: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_general_ctrl3);
+		pr_info("ll_general_ctrl3: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_general_ctrl4);
+		pr_info("ll_general_ctrl4: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_error_gen);
+		pr_info("ll_error_gen: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_lfps_5);
+		pr_info("ll_lfps_5: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_lfps_6);
+		pr_info("ll_lfps_6: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_tsn_counters_2);
+		pr_info("ll_tsn_counters_2: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_tsn_counters_3);
+		pr_info("ll_tsn_counters_3: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_lfps_timers_2);
+		pr_info("ll_lfps_timers_2: %08X\n", tmp);
+		tmp = readl(&dev->llregs->ll_tsn_chicken_bit);
+		pr_info("ll_tsn_chicken_bit: %08X\n", tmp);
+
+
+        //PL regs
+		pr_info("#### PL REGS ####\n");
+		tmp = readl(&dev->plregs->pl_reg_1);
+		pr_info("pl_reg_1: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_2);
+		pr_info("pl_reg_2: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_3);
+		pr_info("pl_reg_3: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_4);
+		pr_info("pl_reg_4: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_ctrl);
+		pr_info("pl_ep_ctrl: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_6);
+		pr_info("pl_reg_6: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_7);
+		pr_info("pl_reg_7: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_reg_8);
+		pr_info("pl_reg_8: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_status_1);
+		pr_info("pl_ep_status_1: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_status_2);
+		pr_info("pl_ep_status_2: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_status_3);
+		pr_info("pl_ep_status_3: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_status_4);
+		pr_info("pl_ep_status_4: %08X\n", tmp);
+		tmp = readl(&dev->plregs->pl_ep_cfg_4);
+		pr_info("pl_ep_cfg_4: %08X\n", tmp);
+
+        //usb regs
+		pr_info("#### USB REGS ####\n");
+		tmp = readl(&dev->usb->stdrsp);
+		pr_info("stdrsp: %08X\n", tmp);
+		tmp = readl(&dev->usb->relnum);
+		pr_info("relnum: %08X\n", tmp);
+		tmp = readl(&dev->usb->usbctl);
+		pr_info("usbctl: %08X\n", tmp);
+		tmp = readl(&dev->usb->usbstat);
+		pr_info("usbstat: %08X\n", tmp);
+		tmp = readl(&dev->usb->xcvrdiag);
+		pr_info("xcvrdiag: %08X\n", tmp);
+		tmp = readl(&dev->usb->ouraddr);
+		pr_info("ouraddr: %08X\n", tmp);
+		tmp = readl(&dev->usb->ourconfig);
+		pr_info("ourconfig: %08X\n", tmp);
+
+        //pci regs
+		pr_info("#### PCI REGS ####\n");
+		tmp = readl(&dev->pci->pcimstctl);
+		pr_info("pcimstctl: %08X\n", tmp);
+		tmp = readl(&dev->pci->pcimstaddr);
+		pr_info("pcimstaddr: %08X\n", tmp);
+		tmp = readl(&dev->pci->pcimstdata);
+		pr_info("pcimstdata: %08X\n", tmp);
+		tmp = readl(&dev->pci->pcimststat);
+		pr_info("pcimststat: %08X\n", tmp);
+		tmp = readl(&dev->pci->pcimststat);
+		pr_info("pcimststat: %08X\n", tmp);
+
+
+        //PM regs
+		pr_info("#### PM REGS ####\n");
+		tmp = readl(&dev->pmregs->pm_ctl);
+		pr_info("pm_ctl: %08X\n", tmp);
+		tmp = readl(&dev->pmregs->pm_stat);
+		pr_info("pm_stat: %08X\n", tmp);
+
+        //DEP regs
+		pr_info("#### DEP REGS ####\n");
+		for (int i = 0; i < 5; i++)
+		{
+		    tmp = readl(&dev->dep[0].dep_cfg);
+		    pr_info("dep_cfg[%d]: %08X\n", i, tmp);
+		    tmp = readl(&dev->dep[0].dep_rsp);
+		    pr_info("dep_rsp[%d]: %08X\n", i, tmp);
+        }
+
+        //INDEXED regs
+		pr_info("#### INDEXED REGS ####\n");
+		for (int i = 0; i < 0xff; i++)
+		{
+	       tmp = get_idx_reg(dev->regs, i);
+		    pr_info("indexed[%d]: %08X\n", i, tmp);
+        }
+
+		pr_info("#### EP REGS ####\n");
+		for (int i = 0; i < dev->n_ep; i++)
+		{
+			tmp = readl(&dev->epregs[i].ep_cfg);
+			pr_info("ep_cfg[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->epregs[i].ep_rsp);
+			pr_info("ep_rsp[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->epregs[i].ep_irqenb);
+			pr_info("ep_irqenb[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->epregs[i].ep_stat);
+			pr_info("ep_stat[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->epregs[i].ep_avail);
+			pr_info("ep_avail[%d]: %08X\n", i, tmp);
+			tmp = readl(&dev->epregs[i].ep_data);
+			pr_info("ep_data[%d]: %08X\n", i, tmp);
+		}
+        return 0;
+    }
+    break;
+    default:
+        return -ENOTTY;
+    }
+}
+
+
 static const struct usb_gadget_ops net2280_ops = {
 	.get_frame	= net2280_get_frame,
 	.wakeup		= net2280_wakeup,
@@ -1621,6 +1956,7 @@ static const struct usb_gadget_ops net2280_ops = {
 	.pullup		= net2280_pullup,
 	.udc_start	= net2280_start,
 	.udc_stop	= net2280_stop,
+    .ioctl     = net2280_ioctl,
 	.udc_async_callbacks = net2280_async_callbacks,
 	.match_ep	= net2280_match_ep,
 };
@@ -2108,16 +2444,12 @@ static void usb_reset_338x(struct net2280 *dev)
 
 	/* clear old dma and irq state */
 	for (tmp = 0; tmp < 4; tmp++) {
-		struct net2280_ep *ep = &dev->ep[tmp + 1];
-		struct net2280_dma_regs __iomem *dma;
-
-		if (ep->dma) {
-			abort_dma(ep);
-		} else {
-			dma = &dev->dma[tmp];
-			writel(BIT(DMA_ABORT), &dma->dmastat);
-			writel(0, &dma->dmactl);
-		}
+		struct net2280_dma_regs __iomem *dma = &dev->dma[tmp];
+		/* Abort each DMA engine unconditionally; endpoint queues (if any)
+		 * will be drained by nuke() in stop_activity().
+		 */
+		writel(BIT(DMA_ABORT), &dma->dmastat);
+		writel(0, &dma->dmactl);
 	}
 
 	writel(~0, &dev->regs->irqstat0), writel(~0, &dev->regs->irqstat1);
@@ -2152,6 +2484,7 @@ static void usb_reinit_228x(struct net2280 *dev)
 {
 	u32	tmp;
 
+	dev->dma_ep[0] = dev->dma_ep[1] = dev->dma_ep[2] = dev->dma_ep[3] = NULL;
 	/* basic endpoint init */
 	for (tmp = 0; tmp < 7; tmp++) {
 		struct net2280_ep	*ep = &dev->ep[tmp];
@@ -2160,10 +2493,13 @@ static void usb_reinit_228x(struct net2280 *dev)
 		ep->ep.caps = ep_info_dft[tmp].caps;
 		ep->dev = dev;
 		ep->num = tmp;
+		ep->dma_chan = 0xFF;
 
 		if (tmp > 0 && tmp <= 4) {
 			ep->fifo_size = 1024;
 			ep->dma = &dev->dma[tmp - 1];
+			ep->dma_chan = tmp - 1;
+			dev->dma_ep[ep->dma_chan] = ep;
 		} else
 			ep->fifo_size = 64;
 		ep->regs = &dev->epregs[tmp];
@@ -2188,6 +2524,7 @@ static void usb_reinit_228x(struct net2280 *dev)
 static void usb_reinit_338x(struct net2280 *dev)
 {
 	int i;
+	dev->dma_ep[0] = dev->dma_ep[1] = dev->dma_ep[2] = dev->dma_ep[3] = NULL;
 	u32 tmp, val;
 	static const u32 ne[9] = { 0, 1, 2, 3, 4, 1, 2, 3, 4 };
 	static const u32 ep_reg_addr[9] = { 0x00, 0xC0, 0x00, 0xC0, 0x00,
@@ -2203,6 +2540,9 @@ static void usb_reinit_338x(struct net2280 *dev)
 						   ep_info_dft[i].caps;
 		ep->dev = dev;
 		ep->num = i;
+		ep->dma = NULL;
+		ep->dma_chan = 0xFF;
+		/* DMA assignment configured after endpoint regs are set */
 
 		if (i > 0 && i <= 4)
 			ep->dma = &dev->dma[i - 1];
@@ -2227,6 +2567,30 @@ static void usb_reinit_338x(struct net2280 *dev)
 
 		ep_reset_338x(dev->regs, ep);
 	}
+
+	/*
+	 * DMA channel assignment policy:
+	 *   - Enhanced mode: use all 4 DMA engines for Bulk IN endpoints ep1in/ep2in/ep3in/ep4in.
+	 *     Map DMA0->ep1in, DMA1->ep2in, DMA2->ep3in, DMA3->ep4in.
+	 *   - Non-enhanced mode: keep legacy mapping DMA(n)->ep[n+1].
+	 */
+	dev->dma_ep[0] = dev->dma_ep[1] = dev->dma_ep[2] = dev->dma_ep[3] = NULL;
+	if (dev->enhanced_mode) {
+		dev->ep[2].dma = NULL;
+		dev->ep[4].dma = NULL;
+		/* ep indices in enhanced mode: 1=ep1in, 3=ep3in, 6=ep2in, 8=ep4in */
+		dev->ep[1].dma = &dev->dma[0]; dev->ep[1].dma_chan = 0; dev->dma_ep[0] = &dev->ep[1];
+		dev->ep[6].dma = &dev->dma[1]; dev->ep[6].dma_chan = 1; dev->dma_ep[1] = &dev->ep[6];
+		dev->ep[3].dma = &dev->dma[2]; dev->ep[3].dma_chan = 2; dev->dma_ep[2] = &dev->ep[3];
+		dev->ep[8].dma = &dev->dma[3]; dev->ep[8].dma_chan = 3; dev->dma_ep[3] = &dev->ep[8];
+	} else {
+		for (i = 1; i < 5 && i < dev->n_ep; i++) {
+			dev->ep[i].dma = &dev->dma[i - 1];
+			dev->ep[i].dma_chan = i - 1;
+			dev->dma_ep[dev->ep[i].dma_chan] = &dev->ep[i];
+		}
+	}
+
 	usb_ep_set_maxpacket_limit(&dev->ep[0].ep, 512);
 
 	dev->gadget.ep0 = &dev->ep[0].ep;
@@ -2557,9 +2921,11 @@ static void handle_ep_small(struct net2280_ep *ep)
 					ep->stopped = 1;
 					set_halt(ep);
 				}
-				if (!req)
-					allow_status(ep);
-				mode = 2;
+				if (req){
+					//pr_info("#handle_ep_small: allow_status\n");
+					//allow_status(ep);
+					mode = 2;
+				}
 			/* reply to extra IN data tokens with a zlp */
 			} else if (t & BIT(DATA_IN_TOKEN_INTERRUPT)) {
 				if (ep->dev->protocol_stall) {
@@ -3471,7 +3837,10 @@ __acquires(dev->lock)
 			continue;
 		scratch ^= tmp;
 
-		ep = &dev->ep[num + 1];
+		ep = dev->dma_ep[num];
+		if (!ep)
+			continue;
+
 		dma = ep->dma;
 
 		if (!dma)
@@ -3494,25 +3863,25 @@ __acquires(dev->lock)
 				ep->ep.name, tmp);
 			continue;
 		}
-		stop_dma(ep->dma);
-
-		/* OUT transfers terminate when the data from the
-		 * host is in our memory.  Process whatever's done.
-		 * On this path, we know transfer's last packet wasn't
-		 * less than req->length. NAK_OUT_PACKETS may be set,
-		 * or the FIFO may already be holding new packets.
-		 *
-		 * IN transfers can linger in the FIFO for a very
-		 * long time ... we ignore that for now, accounting
-		 * precisely (like PIO does) needs per-packet irqs
-		 */
-		scan_dma_completions(ep);
-
-		/* disable dma on inactive queues; else maybe restart */
-		if (!list_empty(&ep->queue)) {
-			tmp = readl(&dma->dmactl);
-			restart_dma(ep);
+		/*
+		* DMA completion handling:
+		* - IN streaming endpoints: avoid stop/restart cycles which can create NRDY bubbles
+		*   and reduce burst length when a single IN endpoint is active.
+		* - OUT endpoints (if DMA OUT is used): keep legacy stop/restart behavior.
+		*/
+		if (dma_in_no_stop && ep->is_in) {
+			scan_dma_completions(ep);
+			/* If the queue drained completely, quiesce the engine. */
+			if (list_empty(&ep->queue))
+				stop_dma(ep->dma);
+		}else{
+			stop_dma(ep->dma);
+			scan_dma_completions(ep);
+			/* disable dma on inactive queues; else maybe restart */
+			if (!list_empty(&ep->queue))
+				restart_dma(ep);
 		}
+
 		ep->irqs++;
 	}
 
@@ -3586,7 +3955,9 @@ static void net2280_remove(struct pci_dev *pdev)
 	/* then clean up the resources we allocated during probe() */
 	if (dev->requests) {
 		int		i;
-		for (i = 1; i < 5; i++) {
+		for (i = 1; i < dev->n_ep; i++) {
+			if (!dev->ep[i].dma)
+				continue;
 			if (!dev->ep[i].dummy)
 				continue;
 			dma_pool_free(dev->requests, dev->ep[i].dummy,
@@ -3679,12 +4050,15 @@ static int net2280_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev->dma = (struct net2280_dma_regs __iomem *) (base + 0x0180);
 	dev->dep = (struct net2280_dep_regs __iomem *) (base + 0x0200);
 	dev->epregs = (struct net2280_ep_regs __iomem *) (base + 0x0300);
+	dev->pmregs = (struct usb338x_pm_regs __iomem *) (base + 0x06C0);
 
 	if (dev->quirks & PLX_PCIE) {
 		u32 fsmvalue;
 		u32 usbstat;
 		dev->usb_ext = (struct usb338x_usb_ext_regs __iomem *)
 							(base + 0x00b4);
+		dev->fiforegs = (struct usb338x_fifo_regs __iomem *)
+							(base + 0x0500);
 		dev->llregs = (struct usb338x_ll_regs __iomem *)
 							(base + 0x0700);
 		dev->plregs = (struct usb338x_pl_regs __iomem *)
@@ -3741,8 +4115,10 @@ static int net2280_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		retval = -ENOMEM;
 		goto done;
 	}
-	for (i = 1; i < 5; i++) {
-		struct net2280_dma	*td;
+	for (i = 1; i < dev->n_ep; i++) {
+		struct net2280_dma *td;
+		if (!dev->ep[i].dma)
+			continue;
 
 		td = dma_pool_alloc(dev->requests, GFP_KERNEL,
 				&dev->ep[i].td_dma);
@@ -3880,3 +4256,4 @@ module_pci_driver(net2280_pci_driver);
 MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_AUTHOR("David Brownell");
 MODULE_LICENSE("GPL");
+
